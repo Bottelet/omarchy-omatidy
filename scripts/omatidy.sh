@@ -23,6 +23,14 @@ set -o pipefail
 RULES_FILE="${OMATIDY_RULES:-$HOME/.config/omatidy/rules.json}"
 LOG_FILE="${OMATIDY_LOG:-${XDG_STATE_HOME:-$HOME/.local/state}/omatidy/omatidy.log}"
 SETTLE_SECONDS=3
+# The rules file is user-editable and is re-read on every sweep, run and watch
+# tick, so its ceilings belong here in the engine and not only in the UI that
+# happens to write it. A file that is swapped for something enormous, or for a
+# fifo that never returns, must not be able to wedge or exhaust the watcher.
+MAX_RULES_BYTES=2097152
+MAX_RULES=500
+MAX_RULE_FIELD=4096
+MAX_RULE_ITEMS=100
 SWEEP_SECONDS=900
 
 # Suffixes of files still being written; always left alone, like hidden files.
@@ -321,9 +329,85 @@ apply_rule() { # apply_rule <rule-json> <file> <dry-run: 0|1> — logs what happ
 
 # ---------- runners ----------
 
+# Reads the rules file through a single descriptor and caps it before jq is
+# ever handed the contents.
+#
+# Every property is checked on the open descriptor rather than re-checked by
+# pathname, so replacing the file between the check and the read cannot change
+# what was validated. A symlink is tolerated - keeping a config in a dotfiles
+# repo is normal - but only when the link and its target both belong to the
+# user running this, and the target must still be a regular file: a fifo or a
+# device would otherwise hang the watcher on open.
+read_rules_raw() {
+  local fd info kind owner link_owner content bytes
+  # A missing file is the normal first-run state, not something to complain
+  # about. Diagnostics go to stderr because this function's stdout is data.
+  [[ -e "$RULES_FILE" ]] || return 1
+
+  link_owner=$(stat -c '%u' "$RULES_FILE" 2>/dev/null) || return 1
+  if [[ $link_owner != "$UID" ]]; then
+    log_line "rules file refused: not owned by this user" >&2
+    return 1
+  fi
+
+  # Type is checked before the open, not only after it: opening a fifo blocks
+  # until a writer shows up, which would hang the watcher before any check on
+  # the descriptor could run. This test follows symlinks, so a config kept in a
+  # dotfiles repo still resolves; the descriptor check below is what actually
+  # decides, and it cannot be raced after the fact.
+  if [[ ! -f "$RULES_FILE" ]]; then
+    log_line "rules file refused: not a regular file" >&2
+    return 1
+  fi
+
+  # The braces matter: `exec ... 2>/dev/null` on its own would point this
+  # shell's stderr at /dev/null for good, silencing every later diagnostic.
+  # Grouped, the redirection covers only the open, and the descriptor still
+  # lands in this shell.
+  if ! { exec {fd}<"$RULES_FILE"; } 2>/dev/null; then
+    log_line "rules file refused: cannot open" >&2
+    return 1
+  fi
+
+  info=$(stat -L -c '%F|%u' "/proc/self/fd/$fd" 2>/dev/null)
+  kind=${info%%|*}
+  owner=${info##*|}
+  if [[ $kind != "regular file" || $owner != "$UID" ]]; then
+    exec {fd}<&-
+    log_line "rules file refused: not a regular file owned by this user" >&2
+    return 1
+  fi
+
+  # One byte past the ceiling: if that byte arrives the file is over the limit,
+  # and the read itself never pulls in more than the ceiling either way.
+  content=$(head -c $((MAX_RULES_BYTES + 1)) <&"$fd")
+  exec {fd}<&-
+
+  bytes=$(printf '%s' "$content" | wc -c)
+  if (( bytes > MAX_RULES_BYTES )); then
+    log_line "rules file refused: larger than $MAX_RULES_BYTES bytes" >&2
+    return 1
+  fi
+
+  printf '%s' "$content"
+}
+
+# Caps the parsed shape as well as the byte count: a file can sit under the
+# ceiling and still carry a hundred thousand rules or one absurd field.
 load_rules() {
-  [[ -f "$RULES_FILE" ]] || { echo '[]'; return; }
-  jq -c '.rules // []' "$RULES_FILE" 2>/dev/null || echo '[]'
+  local raw
+  raw=$(read_rules_raw) || { echo '[]'; return; }
+  printf '%s' "$raw" | jq -c \
+    --argjson max "$MAX_RULES" --argjson items "$MAX_RULE_ITEMS" --argjson flen "$MAX_RULE_FIELD" '
+      (.rules // [])
+      | if type == "array" then . else [] end
+      | [ .[] | select(type == "object") ][:$max]
+      | map(walk(
+          if type == "string" then .[:$flen]
+          elif type == "array" then .[:$items]
+          else . end
+        ))
+    ' 2>/dev/null || echo '[]'
 }
 
 run_folder() { # run_folder <folder> <dry-run> [only-rule-id]

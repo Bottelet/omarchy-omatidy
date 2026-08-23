@@ -224,6 +224,60 @@ jq -n --arg f "$src" '{rules:[{id:"r1",name:"Off",enabled:false,folder:$f,matchA
 run_engine run-folder "$src" >/dev/null
 check "disabled rules are skipped" [ -f "$src/stay.txt" ]
 
+# ---- rules file is read under a descriptor with hard ceilings
+# The engine re-reads this file on every sweep, run and watch tick, so a file
+# swapped for something enormous or unreadable must not wedge or exhaust it.
+LOG_FILE="$work/guard-log"
+
+RULES_FILE="$work/huge.json"
+{ printf '{"rules":[{"id":"r1","name":"'; head -c 3000000 /dev/zero | tr '\0' 'x'; printf '"}]}'; } > "$RULES_FILE"
+check "an oversized rules file is refused" [ "$(load_rules 2>"$work/err")" = "[]" ]
+check "and the refusal says why" grep -q "larger than" "$work/err"
+check "the refusal never reaches stdout" [ "$(load_rules 2>/dev/null)" = "[]" ]
+
+# Opening a fifo blocks until a writer appears, so this must be refused without
+# ever opening it - a hang here would wedge the watcher, not just this read.
+RULES_FILE="$work/fifo.json"
+mkfifo "$RULES_FILE"
+check "a fifo in place of the rules file is refused promptly" \
+  [ "$(timeout 5 bash -c "$(declare -f log_line read_rules_raw load_rules); RULES_FILE='$RULES_FILE' load_rules" 2>/dev/null)" = "[]" ]
+rm -f "$RULES_FILE"
+
+RULES_FILE="$work"
+check "a directory in place of the rules file is refused" [ "$(load_rules 2>/dev/null)" = "[]" ]
+
+RULES_FILE="$work/many.json"
+jq -n '{rules: [range(900) | {id: ("r" + (. | tostring)), name: "x"}]}' > "$RULES_FILE"
+check "the rule count is capped in the engine" [ "$(load_rules | jq 'length')" = "500" ]
+
+RULES_FILE="$work/longfield.json"
+jq -n '{rules: [{id: "r1", name: ("x" * 9000)}]}' > "$RULES_FILE"
+check "an absurd field is truncated in the engine" \
+  [ "$(load_rules | jq -r '.[0].name | length')" = "4096" ]
+
+RULES_FILE="$work/longarray.json"
+jq -n '{rules: [{id: "r1", conditions: [range(400) | {type: "extension", value: "pdf"}]}]}' > "$RULES_FILE"
+check "an absurd nested array is truncated in the engine" \
+  [ "$(load_rules | jq -r '.[0].conditions | length')" = "100" ]
+
+RULES_FILE="$work/notarray.json"
+printf '%s' '{"rules": {"nope": true}}' > "$RULES_FILE"
+check "a non-array rules value yields nothing" [ "$(load_rules)" = "[]" ]
+
+RULES_FILE="$work/garbage.json"
+printf '%s' 'not json at all' > "$RULES_FILE"
+check "unparseable rules yield nothing" [ "$(load_rules)" = "[]" ]
+
+# Keeping a config in a dotfiles repo is normal, so a symlink the user owns
+# must keep working - it is the target's type and owner that matter.
+jq -n '{rules:[{id:"r1",name:"Real"}]}' > "$work/real-rules.json"
+RULES_FILE="$work/linked.json"
+ln -sf "$work/real-rules.json" "$RULES_FILE"
+check "a user-owned symlink still loads" [ "$(load_rules | jq -r '.[0].name')" = "Real" ]
+
+RULES_FILE="$work/missing.json"
+check "a missing rules file yields nothing" [ "$(load_rules)" = "[]" ]
+
 echo
 echo "Totals: $pass passed, $fail failed"
 exit $((fail > 0))
