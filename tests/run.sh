@@ -134,6 +134,17 @@ run_engine run-folder "$src" >/dev/null
 check "single fresh entry extracts in place" [ -f "$src/only.txt" ]
 check "no stray subfolder" [ ! -e "$src/single/only.txt" ]
 
+# ---- extract collision keeps versioned folder names intact
+src="$work/src10"
+mkfile "$src/x.txt" p; mkfile "$src/y.txt" p
+(cd "$src" && bsdtar -cf "tool-1.0.6.tar" x.txt y.txt && rm x.txt y.txt)
+mkdir -p "$src/tool-1.0.6"   # target name already taken
+RULES="$work/rules10.json"
+jq -n --arg f "$src" '{rules:[{id:"r1",name:"Unpack",enabled:true,folder:$f,matchAll:true,
+  conditions:[{type:"extension",value:"tar"}],actions:[{type:"extract",dest:"",pattern:""}]}]}' > "$RULES"
+run_engine run-folder "$src" >/dev/null
+check "dir collision appends counter after full name" [ -f "$src/tool-1.0.6 2/x.txt" ]
+
 # ---- extract + delete chain (the classic "unzip and bin the zip")
 src="$work/src6"
 mkfile "$src/c.txt" payload; mkfile "$src/d.txt" payload

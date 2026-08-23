@@ -83,6 +83,16 @@ unique_path() { # first free variant of $1, inserting " 2", " 3", ... before the
   printf '%s' "$path"
 }
 
+unique_dir_path() { # like unique_path, but dots are not extensions in folder names
+  local path=$1 n candidate
+  [[ ! -e "$path" ]] && { printf '%s' "$path"; return; }
+  for ((n = 2; n < 10000; n++)); do
+    candidate="$path $n"
+    [[ ! -e "$candidate" ]] && { printf '%s' "$candidate"; return; }
+  done
+  printf '%s' "$path"
+}
+
 replace_tokens() { # replace_tokens <text> <file> <lower-ext: 0|1>
   local text=$1 path=$2 ext mtime
   ext=$(file_suffix "$path")
@@ -256,7 +266,7 @@ apply_rule() { # apply_rule <rule-json> <file> <dry-run: 0|1> — logs what happ
         if (( top_count == 1 )) && [[ ! -e "$dest_dir/$top_first" ]]; then
           target=$dest_dir
         else
-          target=$(unique_path "$dest_dir/$base")
+          target=$(unique_dir_path "$dest_dir/$base")
         fi
         if [[ $dry == 1 ]]; then
           log_line "[$rule_name] extract $short → $target"; continue
