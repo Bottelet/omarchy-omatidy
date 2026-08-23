@@ -1,0 +1,179 @@
+#!/bin/bash
+# Engine test suite. Run: tests/run.sh — prints PASS/FAIL per case, exits
+# non-zero on any failure. Mirrors the omatidy Qt app's engine tests.
+
+set -u
+here=$(cd "$(dirname "$0")" && pwd)
+engine="$here/../scripts/omatidy.sh"
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+
+pass=0; fail=0
+check() { # check <name> <condition...>
+  local name=$1; shift
+  if "$@"; then echo "PASS $name"; ((pass++)); else echo "FAIL $name"; ((fail++)); fi
+}
+not() { ! "$@"; }
+run_engine() { OMATIDY_RULES="$RULES" OMATIDY_LOG="$work/log" bash "$engine" "$@"; }
+
+# source the engine's functions directly for unit-level checks
+# shellcheck disable=SC1090
+OMATIDY_RULES=/dev/null source <(sed '/^# ---------- CLI/,$d' "$engine")
+
+mkfile() { mkdir -p "$(dirname "$1")"; printf '%s' "${2:-hello}" > "$1"; }
+
+# ---- expandPatternTokens
+mkfile "$work/invoice-acme.pdf"
+date=$(date -d "@$(stat -c %Y "$work/invoice-acme.pdf")" '+%Y-%m-%d')
+check "expand pattern tokens" \
+  [ "$(expand_pattern '{date} {name}' "$work/invoice-acme.pdf")" = "$date invoice-acme.pdf" ]
+check "empty pattern keeps filename" \
+  [ "$(expand_pattern '' "$work/invoice-acme.pdf")" = "invoice-acme.pdf" ]
+
+# ---- expandPatternKeepsExtension
+mkfile "$work/report.pdf"
+check "explicit {ext} kept" [ "$(expand_pattern '{name}.{ext}' "$work/report.pdf")" = "report.pdf" ]
+check "dropped extension restored" [ "$(expand_pattern 'renamed' "$work/report.pdf")" = "renamed.pdf" ]
+
+# ---- patternChangesExtension
+mkfile "$work/notes.txt"
+check "pattern changes extension" [ "$(expand_pattern '{name}.md' "$work/notes.txt")" = "notes.md" ]
+mkfile "$work/plan.pdf"
+check "trailing version is not an extension" \
+  [ "$(expand_pattern '{name} v1.2' "$work/plan.pdf")" = "plan v1.2.pdf" ]
+
+# ---- uniquePathCounts
+mkfile "$work/taken.txt"
+check "unique path counts" [ "$(unique_path "$work/taken.txt")" = "$work/taken 2.txt" ]
+check "free path untouched" [ "$(unique_path "$work/free.txt")" = "$work/free.txt" ]
+
+# ---- conditions
+mkfile "$work/a.PDF"
+check "extension matches case-insensitively" condition_matches extension "pdf, docx" "$work/a.PDF"
+mkfile "$work/a.txt"
+check "extension rejects others" not condition_matches extension "pdf, docx" "$work/a.txt"
+mkfile "$work/arch.iso"
+check "glob matches" condition_matches nameGlob "*.iso" "$work/arch.iso"
+mkfile "$work/arch.iso.txt"
+check "glob anchors" not condition_matches nameGlob "*.iso" "$work/arch.iso.txt"
+mkfile "$work/old.zip"
+touch -d "10 days ago" "$work/old.zip"
+check "older-than hits" condition_matches olderThanDays 7 "$work/old.zip"
+check "older-than respects window" not condition_matches olderThanDays 30 "$work/old.zip"
+mkfile "$work/body.txt" "the invoice total"
+check "content contains" condition_matches contentContains invoice "$work/body.txt"
+check "content miss" not condition_matches contentContains receipt "$work/body.txt"
+
+# ---- anyVersusAll
+mkfile "$work/invoice.txt"
+all_rule='{"matchAll":true,"conditions":[{"type":"nameContains","value":"invoice"},{"type":"extension","value":"pdf"}]}'
+any_rule='{"matchAll":false,"conditions":[{"type":"nameContains","value":"invoice"},{"type":"extension","value":"pdf"}]}'
+check "all requires every condition" not rule_matches "$all_rule" "$work/invoice.txt"
+check "any needs just one" rule_matches "$any_rule" "$work/invoice.txt"
+
+# ---- ignoresPartialDownloads
+mkfile "$work/movie.mkv.part"
+mkfile "$work/.hidden"
+mkfile "$work/fine.pdf"
+check "ignores .part" should_ignore "$work/movie.mkv.part"
+check "ignores hidden" should_ignore "$work/.hidden"
+check "keeps normal files" not should_ignore "$work/fine.pdf"
+
+# ---- moveRenamesWithPattern (full run through rules.json)
+src="$work/src1"; dst="$work/dst1"
+mkfile "$src/acme invoice.pdf" "invoice body"
+date=$(date -d "@$(stat -c %Y "$src/acme invoice.pdf")" '+%Y-%m-%d')
+RULES="$work/rules1.json"
+jq -n --arg f "$src" --arg d "$dst" '{rules:[{id:"r1",name:"Invoices",enabled:true,folder:$f,matchAll:true,
+  conditions:[{type:"nameContains",value:"invoice"}],
+  actions:[{type:"move",dest:$d,pattern:"{date} {name}"}]}]}' > "$RULES"
+run_engine run-folder "$src" >/dev/null
+check "move renames with pattern" [ -f "$dst/$date acme invoice.pdf" ]
+check "source is gone" [ ! -e "$src/acme invoice.pdf" ]
+
+# ---- destinationExpandsTokens
+src="$work/src2"; dst="$work/dst2"
+mkfile "$src/slides.PDF"
+RULES="$work/rules2.json"
+jq -n --arg f "$src" --arg d "$dst/{ext}" '{rules:[{id:"r1",name:"Sort",enabled:true,folder:$f,matchAll:true,
+  conditions:[],actions:[{type:"move",dest:$d,pattern:""}]}]}' > "$RULES"
+run_engine run-folder "$src" >/dev/null
+check "destination expands {ext} lowercased" [ -f "$dst/pdf/slides.PDF" ]
+
+# ---- firstMatchingRuleWins
+src="$work/src3"; a="$work/dstA"; b="$work/dstB"
+mkfile "$src/doc.pdf" x
+RULES="$work/rules3.json"
+jq -n --arg f "$src" --arg a "$a" --arg b "$b" '{rules:[
+  {id:"rA",name:"A",enabled:true,folder:$f,matchAll:true,conditions:[{type:"extension",value:"pdf"}],actions:[{type:"move",dest:$a,pattern:""}]},
+  {id:"rB",name:"B",enabled:true,folder:$f,matchAll:true,conditions:[{type:"extension",value:"pdf"}],actions:[{type:"move",dest:$b,pattern:""}]}]}' > "$RULES"
+run_engine run-folder "$src" >/dev/null
+check "first matching rule wins" [ -f "$a/doc.pdf" ]
+check "second rule skipped" [ ! -e "$b/doc.pdf" ]
+
+# ---- extractIntoSubfolder (+ archive left for a chained action)
+src="$work/src4"
+mkfile "$src/a.txt" payload; mkfile "$src/b.txt" payload
+(cd "$src" && bsdtar -cf bundle.tar a.txt b.txt && rm a.txt b.txt)
+RULES="$work/rules4.json"
+jq -n --arg f "$src" '{rules:[{id:"r1",name:"Unpack",enabled:true,folder:$f,matchAll:true,
+  conditions:[{type:"extension",value:"tar"}],actions:[{type:"extract",dest:"",pattern:""}]}]}' > "$RULES"
+run_engine run-folder "$src" >/dev/null
+check "loose entries land in archive-named folder" [ -f "$src/bundle/a.txt" ]
+check "second entry too" [ -f "$src/bundle/b.txt" ]
+check "archive kept for chained trash" [ -f "$src/bundle.tar" ]
+
+# ---- extractSingleEntryInPlace
+src="$work/src5"
+mkfile "$src/only.txt" payload
+(cd "$src" && bsdtar -cf single.tar only.txt && rm only.txt)
+RULES="$work/rules5.json"
+jq -n --arg f "$src" '{rules:[{id:"r1",name:"Unpack",enabled:true,folder:$f,matchAll:true,
+  conditions:[{type:"extension",value:"tar"}],actions:[{type:"extract",dest:"",pattern:""}]}]}' > "$RULES"
+run_engine run-folder "$src" >/dev/null
+check "single fresh entry extracts in place" [ -f "$src/only.txt" ]
+check "no stray subfolder" [ ! -e "$src/single/only.txt" ]
+
+# ---- extract + delete chain (the classic "unzip and bin the zip")
+src="$work/src6"
+mkfile "$src/c.txt" payload; mkfile "$src/d.txt" payload
+(cd "$src" && bsdtar --format zip -cf pack.zip c.txt d.txt && rm c.txt d.txt)
+RULES="$work/rules6.json"
+jq -n --arg f "$src" '{rules:[{id:"r1",name:"Unzip",enabled:true,folder:$f,matchAll:true,
+  conditions:[{type:"extension",value:"zip"}],actions:[{type:"extract",dest:"",pattern:""},{type:"delete",dest:"",pattern:""}]}]}' > "$RULES"
+run_engine run-folder "$src" >/dev/null
+check "zip extracted" [ -f "$src/pack/c.txt" ]
+check "zip deleted after extract" [ ! -e "$src/pack.zip" ]
+
+# ---- dry run touches nothing
+src="$work/src7"
+mkfile "$src/keep.pdf"
+RULES="$work/rules7.json"
+jq -n --arg f "$src" '{rules:[{id:"r1",name:"Dry",enabled:true,folder:$f,matchAll:true,
+  conditions:[],actions:[{type:"delete",dest:"",pattern:""}]}]}' > "$RULES"
+out=$(run_engine run-folder "$src" --dry-run)
+check "dry run reports" grep -q "delete keep.pdf" <<< "$out"
+check "dry run touches nothing" [ -f "$src/keep.pdf" ]
+
+# ---- run-rule targets one rule only
+src="$work/src8"; dst="$work/dst8"
+mkfile "$src/one.txt"
+RULES="$work/rules8.json"
+jq -n --arg f "$src" --arg d "$dst" '{rules:[
+  {id:"other",name:"Other",enabled:true,folder:$f,matchAll:true,conditions:[],actions:[{type:"delete",dest:"",pattern:""}]},
+  {id:"mine",name:"Mine",enabled:true,folder:$f,matchAll:true,conditions:[],actions:[{type:"move",dest:$d,pattern:""}]}]}' > "$RULES"
+run_engine run-rule mine >/dev/null
+check "run-rule runs only that rule" [ -f "$dst/one.txt" ]
+
+# ---- disabled rules are skipped
+src="$work/src9"
+mkfile "$src/stay.txt"
+RULES="$work/rules9.json"
+jq -n --arg f "$src" '{rules:[{id:"r1",name:"Off",enabled:false,folder:$f,matchAll:true,
+  conditions:[],actions:[{type:"delete",dest:"",pattern:""}]}]}' > "$RULES"
+run_engine run-folder "$src" >/dev/null
+check "disabled rules are skipped" [ -f "$src/stay.txt" ]
+
+echo
+echo "Totals: $pass passed, $fail failed"
+exit $((fail > 0))

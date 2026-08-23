@@ -1,0 +1,16 @@
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  engine:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install engine dependencies
+        run: sudo apt-get update && sudo apt-get install -y jq libarchive-tools
+      - name: Run engine test suite
+        run: bash tests/run.sh

@@ -1,0 +1,16 @@
+{
+  "schemaVersion": 1,
+  "id": "bottelet.omatidy",
+  "name": "Omatidy",
+  "version": "1.0.0",
+  "author": "Casper Bottelet",
+  "license": "MIT",
+  "description": "Rule-based file tidying. A hotkey-summoned rules pane and a background folder watcher: invoices filed by date, downloads unzipped, old installers binned — automatically.",
+  "kinds": [
+    "overlay"
+  ],
+  "keepLoaded": true,
+  "entryPoints": {
+    "overlay": "Overlay.qml"
+  }
+}
