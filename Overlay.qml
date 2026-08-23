@@ -28,7 +28,7 @@ Item {
   property int cardHeight: Math.min(Style.space(600), panel.height - Style.gapsOut * 2)
   property int listWidth: Style.space(260)
 
-  readonly property string scriptsDir: Qt.resolvedUrl("scripts/").toString().replace("file://", "")
+  readonly property string scriptsDir: decodeURIComponent(Qt.resolvedUrl("scripts/").toString()).replace("file://", "")
   readonly property string configDir: Quickshell.env("HOME") + "/.config/omatidy"
   readonly property string rulesPath: configDir + "/rules.json"
   readonly property string watchMarker: configDir + "/watching"
@@ -90,7 +90,7 @@ Item {
   function open(payloadJson) {
     root.opened = true
     root.resultLines = []
-    rulesFile.reload()
+    root.reloadRules()
     logTailProc.running = true
     Qt.callLater(function() { keyCatcher.forceActiveFocus() })
   }
@@ -131,6 +131,7 @@ Item {
     if (!rulesLoaded) return
     root.rules = next
     root.pendingSave = JSON.stringify({ rules: next }, null, 2)
+    saveProc.stdinEnabled = true
     saveProc.running = true
   }
 
@@ -168,30 +169,68 @@ Item {
     patchRule(index, patch)
   }
 
+  // The save payload goes over stdin: argv strings cap out silently at
+  // MAX_ARG_STRLEN (~128 KiB), and the rules file is exactly the kind of
+  // thing that grows.
   Process {
     id: saveProc
     command: ["bash", "-c",
-      'mkdir -p "$(dirname "$2")" && printf %s "$1" | jq . > "$2.tmp" && mv "$2.tmp" "$2"',
-      "omatidy-save", root.pendingSave, root.rulesPath]
-    // Re-arm the watch: a FileView pointed at a path that didn't exist yet
-    // never fires fileChanged, so every write re-reads explicitly.
-    onExited: rulesFile.reload()
+      'mkdir -p "$(dirname "$1")" && jq . > "$1.tmp" && mv "$1.tmp" "$1"',
+      "omatidy-save", root.rulesPath]
+    onStarted: {
+      write(root.pendingSave)
+      root.pendingSave = ""
+      stdinEnabled = false  // close stdin so jq sees EOF
+    }
+    onExited: root.reloadRules()
   }
 
-  FileView {
-    id: rulesFile
-    path: root.rulesPath
-    watchChanges: true
-    printErrors: false
-    onLoaded: { root.rulesLoaded = true; root.applyRulesText(text()) }
-    onLoadFailed: root.rulesLoaded = true  // no file yet: empty is a valid state
-    onFileChanged: reload()
+  // rules.json is locally writable and this overlay is keep-loaded, so never
+  // materialize it unbounded: read through a hard byte cap instead of a
+  // FileView, and re-read on inotify events instead of watching the content.
+  function reloadRules() {
+    rulesReadProc.running = false
+    rulesReadProc.running = true
+  }
+
+  Process {
+    id: rulesReadProc
+    command: ["bash", "-c", 'head -c 2097152 "$1" 2>/dev/null || true', "omatidy-rules", root.rulesPath]
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        root.rulesLoaded = true  // no file yet: empty is a valid state
+        root.applyRulesText(text)
+      }
+    }
+    Component.onCompleted: running = true
+  }
+
+  Process {
+    id: rulesWatchProc
+    command: ["bash", "-c",
+      'mkdir -p "$1" && exec inotifywait -m -q -e close_write -e moved_to -e create --format %f "$1"',
+      "omatidy-rules-watch", root.configDir]
+    stdout: SplitParser {
+      onRead: function(line) {
+        if (String(line).trim() === "rules.json") rulesDebounce.restart()
+      }
+    }
+    Component.onCompleted: running = true
+  }
+
+  Timer {
+    id: rulesDebounce
+    interval: 200
+    onTriggered: root.reloadRules()
   }
 
   function applyRulesText(raw) {
+    var s = String(raw || "")
+    if (s.length > 2097152) return  // over the cap means a truncated read; keep current rules
     try {
-      var parsed = JSON.parse(String(raw || ""))
-      if (parsed && Array.isArray(parsed.rules)) root.rules = parsed.rules
+      var parsed = JSON.parse(s)
+      if (parsed && Array.isArray(parsed.rules)) root.rules = parsed.rules.slice(0, 500)
     } catch (e) { /* mid-edit file; keep current rules */ }
   }
 
@@ -217,14 +256,21 @@ Item {
     if (!runProc.running) runProc.running = true
   }
 
+  // Run output covers arbitrarily many watched files; cap the bytes before
+  // the collector and the lines kept in the model so a huge run can't grow
+  // the keep-loaded shell.
   Process {
     id: runProc
-    command: ["bash", root.scriptsDir + "omatidy.sh", "run-rule", root.actionRuleId]
+    command: ["bash", "-c", 'bash "$1" "${@:2}" | head -c 262144',
+      "omatidy-run", root.scriptsDir + "omatidy.sh", "run-rule", root.actionRuleId]
       .concat(root.actionDry ? ["--dry-run"] : [])
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: {
-        var lines = String(text || "").split("\n").filter(function(l) { return l.trim() !== "" })
+        var lines = String(text || "").split("\n")
+          .filter(function(l) { return l.trim() !== "" })
+          .slice(0, 400)
+          .map(function(l) { return l.slice(0, 500) })
         root.resultLines = lines.length ? lines : ["No files match right now."]
       }
     }
@@ -236,12 +282,13 @@ Item {
 
   Process {
     id: sweepProc
-    command: ["bash", root.scriptsDir + "omatidy.sh", "sweep"]
+    command: ["bash", "-c", 'bash "$1" sweep | head -c 262144',
+      "omatidy-sweep", root.scriptsDir + "omatidy.sh"]
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: {
         var lines = String(text || "").split("\n").filter(function(l) { return l.trim() !== "" })
-        for (var i = 0; i < lines.length; i++) root.pushActivity(lines[i])
+        for (var i = 0; i < lines.length && i < 400; i++) root.pushActivity(lines[i])
       }
     }
   }
@@ -271,7 +318,7 @@ Item {
 
   function pushActivity(line) {
     var next = activity.slice()
-    next.unshift(line)
+    next.unshift(String(line).slice(0, 500))
     root.activity = next.slice(0, 40)
   }
 
@@ -289,7 +336,7 @@ Item {
   // Seed the activity list from the log once per shell session.
   Process {
     id: logTailProc
-    command: ["bash", "-c", 'tail -n 20 "$1" 2>/dev/null | tac', "omatidy-tail", root.logPath]
+    command: ["bash", "-c", 'tail -n 20 "$1" 2>/dev/null | tac | head -c 32768', "omatidy-tail", root.logPath]
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: {

@@ -257,9 +257,24 @@ apply_rule() { # apply_rule <rule-json> <file> <dry-run: 0|1> — logs what happ
         local dest_dir listing top_count top_first base target
         dest_dir=$(expand_home "$(replace_tokens "$(printf '%s' "$dest" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')" "$current" 1)")
         [[ -z "$dest_dir" ]] && dest_dir=$(dirname "$current")
-        # awk caps how much listing is held in memory while still draining
-        # the pipe, so pipefail keeps reporting bsdtar's own failures.
-        listing=$(timeout 30 bsdtar -tf "$current" 2>/dev/null | awk 'NR <= 20000') \
+        # Refuse archives that could exhaust disk or memory before anything
+        # is extracted: cap the entry count and the declared decompressed
+        # total. awk drains the pipe so pipefail still reports bsdtar's own
+        # failures.
+        local guard entry_count total_size
+        guard=$(timeout 30 bsdtar -tvf "$current" 2>/dev/null \
+          | awk '{ n = NR; if ($5 ~ /^[0-9]+$/) s += $5 } END { printf "%d %.0f\n", n, s }') \
+          || { log_line "error: [$rule_name] could not read $short (not an archive?)"; continue; }
+        entry_count=${guard%% *}
+        total_size=${guard##* }
+        if (( entry_count == 0 )) || (( entry_count > 20000 )) || (( total_size > 8589934592 )); then
+          log_line "error: [$rule_name] refusing $short: $entry_count entries, $total_size bytes decompressed is over the safety cap"
+          continue
+        fi
+        # awk caps rows and bytes of listing held in memory while still
+        # draining the pipe.
+        listing=$(timeout 30 bsdtar -tf "$current" 2>/dev/null \
+          | awk '{ if (NR <= 20000 && bytes < 2000000) { line = substr($0, 1, 4096); print line; bytes += length(line) + 1 } }') \
           || { log_line "error: [$rule_name] could not read $short (not an archive?)"; continue; }
         # Top-level entries decide the shape: one fresh entry extracts in
         # place, anything else goes into a folder named after the archive.
