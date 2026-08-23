@@ -77,6 +77,18 @@ handling), run on every push by CI:
 tests/run.sh
 ```
 
+## Security
+
+Omatidy makes **no network requests** — everything runs locally as your user.
+The watcher only ever touches the folders your rules point at, and filenames
+are handled strictly as data: every external command gets them as arguments
+(argv arrays end to end), nothing is interpolated into a shell string, and
+names shown in the pane render as plain text. Extraction relies on `bsdtar`'s
+default protections (absolute paths, `..` traversal, and writes through
+symlinks are refused) and never overwrites existing files. Symlinks and
+hidden files in watched folders are always ignored. The test suite includes
+hostile-filename and traversal-archive regression cases.
+
 ## Remove
 
 ```sh

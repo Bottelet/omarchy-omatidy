@@ -176,6 +176,45 @@ jq -n --arg f "$src" --arg d "$dst" '{rules:[
 run_engine run-rule mine >/dev/null
 check "run-rule runs only that rule" [ -f "$dst/one.txt" ]
 
+# ---- hostile filenames are data, never code
+src="$work/srcH"; dst="$work/dstH"
+evil='$(touch injected) `touch ticked` ; rm -rf x.pdf'
+mkfile "$src/$evil"
+RULES="$work/rulesH.json"
+jq -n --arg f "$src" --arg d "$dst" '{rules:[{id:"r1",name:"Hostile",enabled:true,folder:$f,matchAll:true,
+  conditions:[{type:"extension",value:"pdf"}],actions:[{type:"move",dest:$d,pattern:"{date} {name}"}]}]}' > "$RULES"
+run_engine run-folder "$src" >/dev/null
+check "hostile filename moved intact" bash -c "ls \"$dst\" | grep -qF 'rm -rf x.pdf'"
+check "no command injection via filename" \
+  bash -c "[ ! -e '$src/injected' ] && [ ! -e injected ] && [ ! -e '$work/injected' ]"
+check "no backtick execution via filename" \
+  bash -c "[ ! -e '$src/ticked' ] && [ ! -e ticked ] && [ ! -e '$work/ticked' ]"
+
+# ---- glob metacharacters in rule values do not expand
+src="$work/srcG"; mkfile "$src/a.txt"
+check "stray glob in extension rule stays literal" not condition_matches extension "*" "$src/a.txt"
+
+# ---- traversal archives are refused by extraction
+if command -v python3 >/dev/null; then
+  src="$work/srcT"; mkdir -p "$src"
+  python3 - "$src/evil.tar" <<'EOF'
+import io, sys, tarfile
+t = tarfile.open(sys.argv[1], "w")
+info = tarfile.TarInfo("../escaped.txt"); data = b"escaped"
+info.size = len(data); t.addfile(info, io.BytesIO(data))
+t.close()
+EOF
+  RULES="$work/rulesT.json"
+  jq -n --arg f "$src" '{rules:[{id:"r1",name:"Trap",enabled:true,folder:$f,matchAll:true,
+    conditions:[{type:"extension",value:"tar"}],actions:[{type:"extract",dest:"",pattern:""}]}]}' > "$RULES"
+  out=$(run_engine run-folder "$src" 2>&1)
+  check "traversal archive reported as error" grep -q "error:" <<< "$out"
+  check "traversal payload did not escape" \
+    bash -c "[ ! -e '$src/escaped.txt' ] && [ ! -e '$work/escaped.txt' ]"
+else
+  echo "SKIP traversal archive tests (python3 not available)"
+fi
+
 # ---- disabled rules are skipped
 src="$work/src9"
 mkfile "$src/stay.txt"

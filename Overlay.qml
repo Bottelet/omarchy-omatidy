@@ -468,6 +468,7 @@ Item {
                         Text {
                           width: parent.width
                           text: ruleRow.modelData.name || "Untitled rule"
+                          textFormat: Text.PlainText
                           color: ruleRow.selected ? root.selectedText
                             : ruleRow.ruleEnabled ? root.foreground : root.dim
                           font.family: root.fontFamily
@@ -477,6 +478,7 @@ Item {
                         Text {
                           width: parent.width
                           text: root.prettyPath(ruleRow.modelData.folder)
+                          textFormat: Text.PlainText
                           color: ruleRow.selected ? Qt.darker(root.selectedText, 1.3) : root.dim
                           font.family: root.fontFamily
                           font.pixelSize: Style.font.caption
@@ -584,7 +586,10 @@ Item {
                 Text {
                   required property var modelData
                   width: activityColumn.width
+                  // Log lines carry filenames from watched folders — untrusted;
+                  // PlainText keeps a crafted name from being parsed as markup.
                   text: modelData
+                  textFormat: Text.PlainText
                   color: String(modelData).indexOf("error:") >= 0 ? Color.urgent : root.dim
                   font.family: root.fontFamily
                   font.pixelSize: Style.font.caption
@@ -892,7 +897,9 @@ Item {
                   Text {
                     required property var modelData
                     width: editorColumn.width
+                    // Preview/run lines carry filenames — untrusted, render as plain text.
                     text: modelData
+                    textFormat: Text.PlainText
                     color: String(modelData).indexOf("error:") >= 0 ? Color.urgent : root.foreground
                     font.family: root.fontFamily
                     font.pixelSize: Style.font.caption

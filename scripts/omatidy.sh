@@ -144,8 +144,12 @@ condition_matches() { # condition_matches <type> <value> <file>
       [[ "$lname" == $lglob ]] ;;
     extension)
       local suffix wanted
+      local -a wanted_list
       suffix=$(file_suffix "$path"); suffix=${suffix,,}
-      for wanted in ${value//,/ }; do
+      # read -ra splits without pathname expansion, so a stray "*" in the
+      # rule value can never glob the working directory.
+      IFS=$', \t' read -ra wanted_list <<< "$value"
+      for wanted in "${wanted_list[@]}"; do
         wanted=${wanted,,}
         [[ "$wanted" == "$suffix" || "$wanted" == ".$suffix" ]] && return 0
       done
@@ -253,7 +257,9 @@ apply_rule() { # apply_rule <rule-json> <file> <dry-run: 0|1> — logs what happ
         local dest_dir listing top_count top_first base target
         dest_dir=$(expand_home "$(replace_tokens "$(printf '%s' "$dest" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')" "$current" 1)")
         [[ -z "$dest_dir" ]] && dest_dir=$(dirname "$current")
-        listing=$(timeout 30 bsdtar -tf "$current" 2>/dev/null) \
+        # awk caps how much listing is held in memory while still draining
+        # the pipe, so pipefail keeps reporting bsdtar's own failures.
+        listing=$(timeout 30 bsdtar -tf "$current" 2>/dev/null | awk 'NR <= 20000') \
           || { log_line "error: [$rule_name] could not read $short (not an archive?)"; continue; }
         # Top-level entries decide the shape: one fresh entry extracts in
         # place, anything else goes into a folder named after the archive.
