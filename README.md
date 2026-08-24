@@ -102,8 +102,12 @@ trace.
 ## Dependencies
 
 Everything ships with Omarchy: `jq`, `bsdtar` (libarchive), `gio` (glib2),
-`inotify-tools`. Optional: `poppler` (`pdftotext`) for content matching
-inside PDFs.
+`inotify-tools`, `python3`. Optional: `poppler` (`pdftotext`) for content
+matching inside PDFs.
+
+`python3` is used for exactly one thing: opening the rules file with
+`O_NOFOLLOW | O_NONBLOCK` and validating it on that descriptor, which bash
+cannot express. Nothing else in the engine needs it.
 
 ## License
 

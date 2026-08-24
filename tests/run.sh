@@ -268,12 +268,32 @@ RULES_FILE="$work/garbage.json"
 printf '%s' 'not json at all' > "$RULES_FILE"
 check "unparseable rules yield nothing" [ "$(load_rules)" = "[]" ]
 
-# Keeping a config in a dotfiles repo is normal, so a symlink the user owns
-# must keep working - it is the target's type and owner that matter.
+# O_NOFOLLOW: a symlink at the final component is refused rather than resolved,
+# so a swap to a link pointing at some other same-owner file cannot be smuggled
+# past the checks.
 jq -n '{rules:[{id:"r1",name:"Real"}]}' > "$work/real-rules.json"
 RULES_FILE="$work/linked.json"
 ln -sf "$work/real-rules.json" "$RULES_FILE"
-check "a user-owned symlink still loads" [ "$(load_rules | jq -r '.[0].name')" = "Real" ]
+check "a symlinked rules file is refused, not followed" [ "$(load_rules 2>/dev/null)" = "[]" ]
+
+# Only the final component is governed, so keeping the whole config directory
+# in a dotfiles repo still works.
+mkdir -p "$work/dotfiles/omatidy"
+jq -n '{rules:[{id:"r1",name:"ViaDir"}]}' > "$work/dotfiles/omatidy/rules.json"
+ln -sfn "$work/dotfiles/omatidy" "$work/linkeddir"
+RULES_FILE="$work/linkeddir/rules.json"
+check "a symlinked config directory still loads" [ "$(load_rules | jq -r '.[0].name')" = "ViaDir" ]
+
+# The open cannot be made to hang, whether the fifo is swapped in directly or
+# hidden behind a link.
+RULES_FILE="$work/swap.json"
+mkfifo "$RULES_FILE"
+start=$(date +%s)
+timeout 8 bash -c "$(declare -f log_line read_rules_raw load_rules); BOUNDED_READ_PY='$BOUNDED_READ_PY' MAX_RULES_BYTES=$MAX_RULES_BYTES MAX_RULES=$MAX_RULES MAX_RULE_ITEMS=$MAX_RULE_ITEMS MAX_RULE_FIELD=$MAX_RULE_FIELD RULES_FILE='$RULES_FILE' load_rules" >/dev/null 2>&1
+rc=$?
+elapsed=$(( $(date +%s) - start ))
+check "a fifo swapped in cannot block the open" [ "$rc" != 124 ] && [ "$elapsed" -lt 5 ]
+rm -f "$RULES_FILE"
 
 RULES_FILE="$work/missing.json"
 check "a missing rules file yields nothing" [ "$(load_rules)" = "[]" ]
